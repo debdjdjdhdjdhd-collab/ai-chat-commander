@@ -1,0 +1,10 @@
+{
+  "schemaVersion": 1,
+  "id": "aibot",
+  "version": "1.0.0",
+  "name": "AI Bot",
+  "description": "Chat mein 'bot <kaam>' likho, AI bot commands chala ke kaam kar dega.",
+  "environment": "*",
+  "entrypoints": { "main": ["com.chaos.aibot.AiBot"] },
+  "depends": { "fabricloader": ">=0.17.0", "minecraft": "1.21.11", "java": ">=21", "fabric-api": "*" }
+}
