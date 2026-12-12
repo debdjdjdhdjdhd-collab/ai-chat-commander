@@ -7,13 +7,26 @@ import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import net.fabricmc.api.ModInitializer;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerLifecycleEvents;
+import net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents;
+import net.fabricmc.fabric.api.networking.v1.PayloadTypeRegistry;
+import net.fabricmc.fabric.api.networking.v1.ServerPlayConnectionEvents;
+import net.fabricmc.fabric.api.networking.v1.ServerPlayNetworking;
 import net.fabricmc.fabric.api.message.v1.ServerMessageEvents;
 import net.fabricmc.loader.api.FabricLoader;
+import net.minecraft.entity.LivingEntity;
+import net.minecraft.network.RegistryByteBuf;
+import net.minecraft.network.codec.PacketCodec;
+import net.minecraft.network.codec.PacketCodecs;
+import net.minecraft.network.packet.CustomPayload;
 import net.minecraft.server.MinecraftServer;
+import net.minecraft.server.command.CommandOutput;
 import net.minecraft.server.command.ServerCommandSource;
 import net.minecraft.server.network.ServerPlayerEntity;
 import net.minecraft.server.world.ServerWorld;
 import net.minecraft.text.Text;
+import net.minecraft.util.Hand;
+import net.minecraft.util.Identifier;
+import net.minecraft.util.math.Box;
 import net.minecraft.util.math.Vec2f;
 import net.minecraft.util.math.Vec3d;
 
@@ -28,6 +41,8 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Deque;
 import java.util.HashMap;
+import java.util.HashSet;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -45,7 +60,18 @@ public class AiBot implements ModInitializer {
         String apiUrl = "";                       // khali chhodo = provider ka default
         String prefix = "bot";                    // chat mein "bot ..." likho
         int maxCommands = 100;
+        boolean spawnBot = true;                  // world join pe bot dikhe
+        String botName = "Claude-AI";             // bot ka naam
+        String botSkin = "Claude-AI";             // default skin; menu se badal sakte ho
         List<String> allowedPlayers = new ArrayList<>(); // extra players jo bot use kar sakte hain
+    }
+
+    // Client -> Server: menu se naya skin name bhejne ka packet
+    public record SkinPayload(String skin) implements CustomPayload {
+        public static final Id<SkinPayload> ID = new Id<>(Identifier.of("aibot", "skin"));
+        public static final PacketCodec<RegistryByteBuf, SkinPayload> CODEC =
+            PacketCodec.tuple(PacketCodecs.STRING, SkinPayload::skin, SkinPayload::new);
+        @Override public Id<? extends CustomPayload> getId() { return ID; }
     }
 
     private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
@@ -71,6 +97,10 @@ public class AiBot implements ModInitializer {
         return t;
     });
     private static final Map<UUID, Deque<String[]>> HISTORY = new HashMap<>();
+    private static final Map<UUID, Integer> PENDING = new HashMap<>();   // join ke baad bot spawn countdown
+    private static final Set<UUID> BOT_OWNERS = new HashSet<>();
+    private static int tickCounter = 0;
+    private static int lastSpawnTick = -1000;
 
     @Override
     public void onInitialize() {
@@ -79,6 +109,114 @@ public class AiBot implements ModInitializer {
         ServerLifecycleEvents.SERVER_STOPPED.register(s -> SERVER = null);
         ServerMessageEvents.CHAT_MESSAGE.register((message, sender, params) ->
             onChat(sender, message.getSignedContent()));
+
+        // World join: "Claude-AI joined the game" + bot spawn
+        ServerPlayConnectionEvents.JOIN.register((handler, sender, server) -> {
+            ServerPlayerEntity p = handler.player;
+            if (cfg.spawnBot && allowed(server, p)) {
+                server.getPlayerManager().broadcast(Text.literal("\u00a7e" + cfg.botName + " joined the game"), false);
+                PENDING.put(p.getUuid(), 40);
+            }
+        });
+        ServerPlayConnectionEvents.DISCONNECT.register((handler, server) -> {
+            ServerPlayerEntity p = handler.player;
+            PENDING.remove(p.getUuid());
+            if (BOT_OWNERS.remove(p.getUuid())) {
+                removeBots(server);
+                server.getPlayerManager().broadcast(Text.literal("\u00a7e" + cfg.botName + " left the game"), false);
+            }
+        });
+        ServerTickEvents.END_SERVER_TICK.register(AiBot::botTick);
+
+        // Menu se skin change
+        PayloadTypeRegistry.playC2S().register(SkinPayload.ID, SkinPayload.CODEC);
+        ServerPlayNetworking.registerGlobalReceiver(SkinPayload.ID, (payload, context) -> {
+            ServerPlayerEntity p = context.player();
+            MinecraftServer server = context.server();
+            if (!allowed(server, p)) return;
+            String skin = payload.skin() == null ? "" : payload.skin().trim();
+            if (skin.isEmpty()) skin = "Claude-AI";                       // khali = default
+            if (!skin.matches("[A-Za-z0-9_\\-]{1,32}")) {
+                p.sendMessage(Text.literal("\u00a7c[AI Bot] Skin name mein sirf letters, numbers, _ aur - allowed hain."), false);
+                return;
+            }
+            cfg.botSkin = skin;
+            saveConfig();
+            spawnBot(server, p);   // naye skin ke saath bot dobara spawn
+            p.sendMessage(Text.literal("\u00a7a[AI Bot] Skin badal gayi: " + skin), false);
+        });
+    }
+
+    // ---------- Bot (mannequin) : spawn, follow, remove ----------
+
+    private static void botTick(MinecraftServer server) {
+        tickCounter++;
+
+        Iterator<Map.Entry<UUID, Integer>> it = PENDING.entrySet().iterator();
+        while (it.hasNext()) {
+            Map.Entry<UUID, Integer> en = it.next();
+            int left = en.getValue() - 1;
+            if (left <= 0) {
+                ServerPlayerEntity p = server.getPlayerManager().getPlayer(en.getKey());
+                if (p != null) spawnBot(server, p);
+                it.remove();
+            } else {
+                en.setValue(left);
+            }
+        }
+
+        if (tickCounter % 10 != 0) return;
+        for (UUID id : new ArrayList<>(BOT_OWNERS)) {
+            ServerPlayerEntity p = server.getPlayerManager().getPlayer(id);
+            if (p == null || !(p.getEntityWorld() instanceof ServerWorld sw)) continue;
+            LivingEntity bot = findBot(sw, p);
+            if (bot == null) {
+                if (tickCounter - lastSpawnTick >= 100) spawnBot(server, p); // dimension badli ya kho gaya
+                continue;
+            }
+            double ang = Math.toRadians(p.getYaw());
+            if (bot.distanceTo(p) > 6f) {
+                bot.requestTeleport(p.getX() + Math.cos(ang) * 2, p.getY(), p.getZ() + Math.sin(ang) * 2);
+            }
+            float yaw = (float) Math.toDegrees(Math.atan2(-(p.getX() - bot.getX()), p.getZ() - bot.getZ()));
+            bot.setYaw(yaw);
+            bot.setBodyYaw(yaw);
+            bot.setHeadYaw(yaw);
+        }
+    }
+
+    private static LivingEntity findBot(ServerWorld sw, ServerPlayerEntity p) {
+        Box box = p.getBoundingBox().expand(48);
+        List<LivingEntity> found = sw.getEntitiesByClass(LivingEntity.class, box,
+            e -> e.getCommandTags().contains("aibot"));
+        return found.isEmpty() ? null : found.get(0);
+    }
+
+    private static void removeBots(MinecraftServer server) {
+        try {
+            server.getCommandManager().parseAndExecute(server.getCommandSource(),
+                "kill @e[type=minecraft:mannequin,tag=aibot]");
+        } catch (Exception ignored) { }
+    }
+
+    private static void spawnBot(MinecraftServer server, ServerPlayerEntity p) {
+        if (!(p.getEntityWorld() instanceof ServerWorld sw)) return;
+        lastSpawnTick = tickCounter;
+        removeBots(server);
+        String name = cfg.botName.replace("\"", "");
+        String skin = cfg.botSkin.replace("\"", "");
+        double ang = Math.toRadians(p.getYaw());
+        double x = p.getX() + Math.cos(ang) * 2, y = p.getY(), z = p.getZ() + Math.sin(ang) * 2;
+        String cmd = String.format(Locale.ROOT,
+            "execute in %s positioned %.2f %.2f %.2f run summon minecraft:mannequin ~ ~ ~ "
+            + "{Tags:[\"aibot\"],CustomName:\"%s\",CustomNameVisible:1b,Invulnerable:1b,hide_description:1b,profile:{name:\"%s\"}}",
+            sw.getRegistryKey().getValue(), x, y, z, name, skin);
+        try {
+            server.getCommandManager().parseAndExecute(server.getCommandSource(), cmd);
+            BOT_OWNERS.add(p.getUuid());
+        } catch (Exception e) {
+            System.out.println("[AiBot] bot spawn failed: " + e);
+        }
     }
 
     private static void loadConfig() {
@@ -92,6 +230,15 @@ public class AiBot implements ModInitializer {
             }
         } catch (Exception e) {
             System.out.println("[AiBot] config error: " + e);
+        }
+    }
+
+    private static void saveConfig() {
+        try {
+            Path p = FabricLoader.getInstance().getConfigDir().resolve("aibot.json");
+            Files.writeString(p, GSON.toJson(cfg));
+        } catch (Exception e) {
+            System.out.println("[AiBot] config save error: " + e);
         }
     }
 
@@ -132,7 +279,7 @@ public class AiBot implements ModInitializer {
             + "\nDimension: " + sw.getRegistryKey().getValue()
             + "\nRequest: " + prompt;
 
-        player.sendMessage(Text.literal("§b[AI Bot] §7soch raha hoon..."), false);
+        player.sendMessage(Text.literal("§7<" + cfg.botName + "> soch raha hoon..."), false);
         UUID id = player.getUuid();
 
         POOL.submit(() -> {
@@ -161,13 +308,24 @@ public class AiBot implements ModInitializer {
     }
 
     private static void runCommands(MinecraftServer server, ServerPlayerEntity player, String say, List<String> cmds) {
-        player.sendMessage(Text.literal("§b[AI Bot] §f" + say), false);
+        server.getPlayerManager().broadcast(Text.literal("<" + cfg.botName + "> " + say), false);
         if (!(player.getEntityWorld() instanceof ServerWorld sw)) return;
+        LivingEntity botEntity = findBot(sw, player);
+        if (botEntity != null) botEntity.swingHand(Hand.MAIN_HAND);
+
+        // Command ka feedback/error player ko chat mein dikhane ke liye
+        CommandOutput out = new CommandOutput() {
+            @Override public void sendMessage(Text message) { player.sendMessage(message, false); }
+            @Override public boolean shouldReceiveFeedback() { return true; }
+            @Override public boolean shouldTrackOutput() { return true; }
+            @Override public boolean shouldBroadcastConsoleToOps() { return false; }
+            @Override public boolean cannotBeSilenced() { return false; }
+        };
 
         // Console jaisi full permission, par player ke naam, jagah aur chat output ke saath
         ServerCommandSource src = server.getCommandSource()
             .withEntity(player)
-            .withOutput(player)
+            .withOutput(out)
             .withWorld(sw)
             .withPosition(new Vec3d(player.getX(), player.getY(), player.getZ()))
             .withRotation(new Vec2f(player.getPitch(), player.getYaw()));
